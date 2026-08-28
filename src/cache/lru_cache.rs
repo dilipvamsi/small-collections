@@ -312,14 +312,25 @@ where
         if !self.on_stack {
             return;
         }
-        let mut heap = LruCache::new(self.capacity);
+        let capacity = self.capacity;
         unsafe {
             let mut stack = ManuallyDrop::take(&mut self.data.stack);
+
+            // Switch over to an empty heap cache *before* the migration.
+            //
+            // `LruCache::put` below calls `K::hash`, which is user code and may
+            // unwind. Flipping the discriminant afterwards would leave `self`
+            // still pointing at the stack bits that `stack` has already taken
+            // over, so `Drop` would destroy those entries a second time.
+            // Committing first means an unwind leaves behind a valid heap cache
+            // that is merely missing the entries that had not been moved yet.
+            ptr::write(&mut self.data.heap, ManuallyDrop::new(LruCache::new(capacity)));
+            self.on_stack = false;
+
+            let heap = &mut *self.data.heap;
             while let Some((k, v)) = stack.pop_lru() {
                 heap.put(k, v);
             }
-            ptr::write(&mut self.data.heap, ManuallyDrop::new(heap));
-            self.on_stack = false;
         }
     }
 
@@ -1326,4 +1337,89 @@ mod lru_cache_coverage_tests {
         let _ = lru.iter_mut().count();
         let _ = lru.cap();
     }
+
+    /// `spill_to_heap` must not leave the cache owning entries it has already
+    /// handed over.
+    ///
+    /// The migration takes the inline cache out with `ManuallyDrop::take`, so
+    /// `self` and the local copy own the same entries until `on_stack` is
+    /// flipped at the very end. `LruCache::put` in between calls `K::hash`,
+    /// which is user code and may unwind. If it does, the local copy and the
+    /// partially built heap cache are dropped during unwinding, but `on_stack`
+    /// is still `true`, so `Drop for SmallLruCache` destroys the same entries
+    /// again.
+    #[test]
+    fn spill_to_heap_is_panic_safe() {
+        use std::cell::Cell;
+        use std::hash::{Hash, Hasher};
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        thread_local! {
+            /// Live instances, so that the count is unaffected by however many
+            /// times the cache clones a key internally.
+            static LIVE: Cell<isize> = const { Cell::new(0) };
+            static ARMED: Cell<bool> = const { Cell::new(false) };
+        }
+
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        struct Key(u32);
+
+        impl Key {
+            fn new(v: u32) -> Self {
+                LIVE.with(|l| l.set(l.get() + 1));
+                Key(v)
+            }
+        }
+
+        impl Clone for Key {
+            fn clone(&self) -> Self {
+                Key::new(self.0)
+            }
+        }
+
+        impl Hash for Key {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                // Disarm on the first fire, so that a second destruction during
+                // unwinding is counted rather than aborting the process.
+                if ARMED.with(|a| a.get()) {
+                    ARMED.with(|a| a.set(false));
+                    panic!("the user's Hash impl unwound");
+                }
+                self.0.hash(state);
+            }
+        }
+
+        impl Drop for Key {
+            fn drop(&mut self) {
+                LIVE.with(|l| l.set(l.get() - 1));
+            }
+        }
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            // The LRU capacity is larger than the inline size, so nothing is
+            // evicted before the storage fills up and the next put spills.
+            let mut cache: SmallLruCache<Key, u32, 4> =
+                SmallLruCache::new(NonZeroUsize::new(8).unwrap());
+            cache.put(Key::new(0), 0);
+            cache.put(Key::new(1), 1);
+            cache.put(Key::new(2), 2);
+            cache.put(Key::new(3), 3);
+            assert!(cache.is_on_stack());
+
+            // Arm only now: the put path hashes the query key on the way in.
+            ARMED.with(|a| a.set(true));
+
+            cache.put(Key::new(4), 4);
+        }));
+
+        assert!(result.is_err(), "the spill must have unwound");
+        // A negative count means an entry was destroyed more than once. The
+        // count can be positive: `lru::LruCache::put` takes the key and value
+        // by value, so an unwind inside it leaks the pair it was given. That is
+        // the dependency's behaviour and not a memory-safety problem.
+        assert!(
+            LIVE.with(|l| l.get()) >= 0,
+            "no key may be destroyed twice (live count: {})",
+            LIVE.with(|l| l.get())
+        );    }
 }

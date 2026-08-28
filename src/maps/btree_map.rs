@@ -351,16 +351,25 @@ where
     #[inline(never)]
     unsafe fn spill_to_heap(&mut self) {
         unsafe {
-            let mut heap = BTreeMap::new();
             // ManuallyDrop::take copies the bits out; safe because we immediately overwrite.
             let stack_map = ManuallyDrop::take(&mut self.data.stack);
 
+            // Switch over to an empty heap map *before* the migration.
+            //
+            // `BTreeMap::insert` below calls `K::cmp`, which is user code and
+            // may unwind. Flipping the discriminant afterwards would leave
+            // `self` still pointing at the stack bits that `stack_map` has
+            // already taken over, so `Drop` would destroy those entries a
+            // second time. Committing first means an unwind leaves behind a
+            // valid heap map that is merely missing the entries that had not
+            // been moved yet.
+            self.data.heap = ManuallyDrop::new(BTreeMap::new());
+            self.on_stack = false;
+
+            let heap = &mut *self.data.heap;
             for entry in stack_map {
                 heap.insert(entry.0, entry.1);
             }
-
-            self.data.heap = ManuallyDrop::new(heap);
-            self.on_stack = false;
         }
     }
 
@@ -873,5 +882,71 @@ mod btree_map_coverage_tests {
     fn test_small_btree_map_index_mut_panic() {
         let mut map: SmallBTreeMap<i32, i32, 2> = SmallBTreeMap::new();
         let _val = &mut map[&1];
+    }
+
+    /// `spill_to_heap` must not leave the map owning entries it has already
+    /// handed over.
+    ///
+    /// The migration takes the inline map out with `ManuallyDrop::take`, so
+    /// `self` and the local copy own the same entries until `on_stack` is
+    /// flipped at the very end. `BTreeMap::insert` in between calls `K::cmp`,
+    /// which is user code and may unwind. If it does, the local copy and the
+    /// partially built heap map are dropped during unwinding, but `on_stack`
+    /// is still `true`, so `Drop for SmallBTreeMap` destroys the same entries
+    /// again.
+    #[test]
+    fn spill_to_heap_is_panic_safe() {
+        use std::cell::Cell;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        thread_local! {
+            static DROPS: Cell<usize> = const { Cell::new(0) };
+            static ARMED: Cell<bool> = const { Cell::new(false) };
+        }
+
+        #[derive(PartialEq, Eq)]
+        struct Key(u32);
+
+        impl PartialOrd for Key {
+            fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        impl Ord for Key {
+            fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+                if (self.0 == 1 || other.0 == 1) && ARMED.with(|a| a.get()) {
+                    panic!("the user's Ord impl unwound");
+                }
+                self.0.cmp(&other.0)
+            }
+        }
+
+        impl Drop for Key {
+            fn drop(&mut self) {
+                DROPS.with(|d| d.set(d.get() + 1));
+            }
+        }
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut map: SmallBTreeMap<Key, u32, 4> = SmallBTreeMap::new();
+            map.insert(Key(0), 0);
+            map.insert(Key(1), 1);
+            map.insert(Key(2), 2);
+            map.insert(Key(3), 3);
+
+            // Arm only now: `insert` compares the query key on the way in.
+            ARMED.with(|a| a.set(true));
+
+            // The inline storage is full, so this spills.
+            map.insert(Key(4), 4);
+        }));
+
+        assert!(result.is_err(), "the spill must have unwound");
+        assert_eq!(
+            DROPS.with(|d| d.get()),
+            5,
+            "each key must be destroyed exactly once"
+        );
     }
 }

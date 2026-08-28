@@ -316,14 +316,24 @@ where
     unsafe fn spill_to_heap(&mut self) {
         unsafe {
             let stack_map = ManuallyDrop::take(&mut self.data.stack);
-            let mut new_heap = OrderMap::with_capacity(stack_map.len() * 2);
 
-            for (key, value) in stack_map {
-                new_heap.insert(key, value);
-            }
-
+            // Switch over to an empty heap map *before* the migration.
+            //
+            // `OrderMap::insert` below calls `K::hash` and `K::eq`, which are
+            // user code and may unwind. Flipping the discriminant afterwards
+            // would leave `self` still pointing at the stack bits that
+            // `stack_map` has already taken over, so `Drop` would destroy those
+            // entries a second time. Committing first means an unwind leaves
+            // behind a valid heap map that is merely missing the entries that
+            // had not been moved yet.
+            let new_heap = OrderMap::with_capacity(stack_map.len() * 2);
             ptr::write(&mut self.data.heap, ManuallyDrop::new(new_heap));
             self.on_stack = false;
+
+            let heap = &mut *self.data.heap;
+            for (key, value) in stack_map {
+                heap.insert(key, value);
+            }
         }
     }
 }
@@ -730,5 +740,66 @@ mod ordered_map_coverage_tests {
         m2.insert(2, 20);
 
         assert_ne!(m1, m2);
+    }
+
+    /// `spill_to_heap` must not leave the map owning entries it has already
+    /// handed over.
+    ///
+    /// The migration takes the inline map out with `ManuallyDrop::take`, so
+    /// `self` and the local copy own the same entries until `on_stack` is
+    /// flipped at the very end. `OrderMap::insert` in between calls `K::hash`
+    /// and `K::eq`, which are user code and may unwind. If they do, the local
+    /// copy and the partially built heap map are dropped during unwinding, but
+    /// `on_stack` is still `true`, so `Drop for SmallOrderedMap` destroys the
+    /// same entries again.
+    #[test]
+    fn spill_to_heap_is_panic_safe() {
+        use std::cell::Cell;
+        use std::hash::{Hash, Hasher};
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        thread_local! {
+            static DROPS: Cell<usize> = const { Cell::new(0) };
+            static ARMED: Cell<bool> = const { Cell::new(false) };
+        }
+
+        #[derive(PartialEq, Eq)]
+        struct Key(u32);
+
+        impl Hash for Key {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                if self.0 == 1 && ARMED.with(|a| a.get()) {
+                    panic!("the user's Hash impl unwound");
+                }
+                self.0.hash(state);
+            }
+        }
+
+        impl Drop for Key {
+            fn drop(&mut self) {
+                DROPS.with(|d| d.set(d.get() + 1));
+            }
+        }
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut map: SmallOrderedMap<Key, u32, 4> = SmallOrderedMap::new();
+            map.insert(Key(0), 0);
+            map.insert(Key(1), 1);
+            map.insert(Key(2), 2);
+            map.insert(Key(3), 3);
+
+            // Arm only now: `insert` hashes the query key on the way in.
+            ARMED.with(|a| a.set(true));
+
+            // The inline storage is full, so this spills.
+            map.insert(Key(4), 4);
+        }));
+
+        assert!(result.is_err(), "the spill must have unwound");
+        assert_eq!(
+            DROPS.with(|d| d.get()),
+            5,
+            "each key must be destroyed exactly once"
+        );
     }
 }

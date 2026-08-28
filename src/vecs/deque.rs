@@ -476,18 +476,33 @@ impl<T, const N: usize> SmallDeque<T, N> {
     /// Shortens the deque to at most `len` elements, dropping those beyond.
     pub fn truncate(&mut self, len: usize) {
         if len < self.len {
+            let old_len = self.len;
+            let start = self.wrap_add(self.head, len);
+            let count = old_len - len;
+            let capacity = self.capacity;
+
+            // Commit the new length before destroying anything: an element's
+            // destructor may unwind, and the deque must not be left claiming
+            // ownership of values that have already been destroyed.
+            self.len = len;
+
             unsafe {
                 if self.on_stack {
                     let ptr = (*self.data.stack).as_mut_ptr() as *mut T;
-                    for i in len..self.len {
-                        let real_idx = self.wrap_add(self.head, i);
-                        ptr::drop_in_place(ptr.add(real_idx));
+
+                    // The removed range may wrap around the end of the buffer.
+                    // Drop each contiguous run as a slice, so that a panicking
+                    // destructor does not leak the elements behind it.
+                    let head_run = count.min(capacity - start);
+                    ptr::drop_in_place(ptr::slice_from_raw_parts_mut(ptr.add(start), head_run));
+
+                    if head_run < count {
+                        ptr::drop_in_place(ptr::slice_from_raw_parts_mut(ptr, count - head_run));
                     }
                 } else {
                     (*self.data.heap).truncate(len);
                 }
             }
-            self.len = len;
         }
     }
 
@@ -1183,5 +1198,67 @@ mod deque_ultra_final_coverage_tests {
         *d.back_mut().unwrap() = 70;
         assert_eq!(d.pop_front(), Some(30));
         assert_eq!(d.pop_back(), Some(70));
+    }
+
+    /// `truncate` must not leave the deque claiming ownership of elements it
+    /// has already destroyed.
+    ///
+    /// On the inline path the method destroys the tail elements one by one and
+    /// commits the new length only afterwards. An element's destructor is
+    /// user-controlled and may unwind; if it does, the length is never updated,
+    /// and `Drop for SmallDeque` walks the whole original range a second time.
+    #[test]
+    fn truncate_is_panic_safe() {
+        use std::cell::Cell;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        thread_local! {
+            static LIVE: Cell<isize> = const { Cell::new(0) };
+        }
+
+        struct Item {
+            panic_on_drop: bool,
+        }
+
+        impl Item {
+            fn new(panic_on_drop: bool) -> Self {
+                LIVE.with(|l| l.set(l.get() + 1));
+                Item { panic_on_drop }
+            }
+        }
+
+        impl Drop for Item {
+            fn drop(&mut self) {
+                LIVE.with(|l| l.set(l.get() - 1));
+                if self.panic_on_drop {
+                    // Disarm first: a panic escaping a destructor that is
+                    // itself running during an unwind aborts the process.
+                    self.panic_on_drop = false;
+                    panic!("the element's destructor unwound");
+                }
+            }
+        }
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut deque: SmallDeque<Item, 4> = SmallDeque::new();
+            // Push to the front first, so that `head` is non-zero and the
+            // wrapping index arithmetic is exercised.
+            deque.push_front(Item::new(false));
+            deque.push_back(Item::new(true));
+            deque.push_back(Item::new(false));
+            assert!(deque.is_on_stack());
+
+            deque.truncate(1);
+        }));
+
+        assert!(
+            result.is_err(),
+            "the element at index 1 must have unwound out of `truncate`"
+        );
+        assert_eq!(
+            LIVE.with(|l| l.get()),
+            0,
+            "every element must be destroyed exactly once"
+        );
     }
 }
