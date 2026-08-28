@@ -394,9 +394,24 @@ where
     unsafe fn spill_to_heap(&mut self) {
         unsafe {
             let stack_heap = ptr::read(&*self.data.stack);
-            let std_heap = BinaryHeap::from_iter(stack_heap.into_vec().into_iter().map(K::wrap));
-            ptr::write(&mut self.data.heap, ManuallyDrop::new(std_heap));
+            let items = stack_heap.into_vec().into_iter().map(K::wrap);
+
+            // Switch over to an empty heap *before* the migration.
+            //
+            // Building the heap below calls `T::cmp`, which is user code and
+            // may unwind. Flipping the discriminant afterwards would leave
+            // `self` still pointing at the stack bits that `stack_heap` has
+            // already taken over, so `Drop` would destroy those elements a
+            // second time. Committing first means an unwind leaves behind a
+            // valid heap that is merely missing the elements that had not been
+            // moved yet.
+            ptr::write(&mut self.data.heap, ManuallyDrop::new(BinaryHeap::new()));
             self.on_stack = false;
+
+            let heap = &mut *self.data.heap;
+            for item in items {
+                heap.push(item);
+            }
         }
     }
 
@@ -1135,5 +1150,70 @@ mod heap_coverage_tests {
         assert_eq!(iter.next(), Some(&2));
         assert_eq!(iter.next(), Some(&1));
         assert_eq!(iter.next(), None);
+    }
+
+    /// `spill_to_heap` must not leave the heap owning elements it has already
+    /// handed over.
+    ///
+    /// The migration reads the inline heap out with `ptr::read`, so `self` and
+    /// the local copy own the same elements until `on_stack` is flipped at the
+    /// very end. Building the `BinaryHeap` in between calls `T::cmp`, which is
+    /// user code and may unwind. If it does, the local copy and the partially
+    /// built heap are dropped during unwinding, but `on_stack` is still `true`,
+    /// so `Drop for SmallBinaryHeap` destroys the same elements again.
+    #[test]
+    fn spill_to_heap_is_panic_safe() {
+        use std::cell::Cell;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        thread_local! {
+            static DROPS: Cell<usize> = const { Cell::new(0) };
+            static ARMED: Cell<bool> = const { Cell::new(false) };
+        }
+
+        #[derive(PartialEq, Eq)]
+        struct Item(u32);
+
+        impl PartialOrd for Item {
+            fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        impl Ord for Item {
+            fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+                if (self.0 == 1 || other.0 == 1) && ARMED.with(|a| a.get()) {
+                    panic!("the user's Ord impl unwound");
+                }
+                self.0.cmp(&other.0)
+            }
+        }
+
+        impl Drop for Item {
+            fn drop(&mut self) {
+                DROPS.with(|d| d.set(d.get() + 1));
+            }
+        }
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut heap: SmallBinaryHeap<Item, 4> = SmallBinaryHeap::new();
+            heap.push(Item(0));
+            heap.push(Item(1));
+            heap.push(Item(2));
+            heap.push(Item(3));
+
+            // Arm only now: the pushes above sift the new element into place.
+            ARMED.with(|a| a.set(true));
+
+            // The inline storage is full, so this spills.
+            heap.push(Item(4));
+        }));
+
+        assert!(result.is_err(), "the spill must have unwound");
+        assert_eq!(
+            DROPS.with(|d| d.get()),
+            5,
+            "each element must be destroyed exactly once"
+        );
     }
 }

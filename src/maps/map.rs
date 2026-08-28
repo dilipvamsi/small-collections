@@ -427,14 +427,31 @@ where
             // is now considered "moved from" and should not be dropped.
             let stack_map = ptr::read(&*self.data.stack);
 
-            // 2. Allocate Heap Map
-            // We use capacity * 2 to give breathing room after the spill.
-            // We use FnvBuildHasher to maintain consistent hashing behavior with the stack map.
-            let mut new_heap =
+            // 2. Install an empty heap map and switch over to it *before* the
+            //    migration.
+            //
+            // The loop below calls `K::hash`, which is user code and may
+            // unwind. Flipping the discriminant afterwards would leave `self`
+            // still pointing at the stack bits whose contents `stack_map` has
+            // already taken over, so `Drop` would destroy them a second time.
+            // Committing first means an unwind leaves behind a valid heap map
+            // that is merely missing the elements that had not been moved yet.
+            let new_heap =
                 HashMap::with_capacity_and_hasher(stack_map.len() * 2, FnvBuildHasher::default());
 
             // Cache the hasher builder to avoid cloning it in the loop
             let hasher_builder = new_heap.hasher().clone();
+
+            // CRITICAL: We use `ptr::write` to overwrite the union field.
+            // If we used simple assignment (`self.data.heap = ...`), Rust would try to
+            // Drop the *old* value at that memory address.
+            // But the old value is the `stack` map bits! Treating stack bits as a
+            // heap map pointer would cause a segfault (freeing invalid memory).
+            // `ptr::write` overwrites blindly without dropping the old garbage.
+            ptr::write(&mut self.data.heap, ManuallyDrop::new(new_heap));
+            self.on_stack = false;
+
+            let heap = &mut *self.data.heap;
 
             // 3. Migrate Items (The Efficient Way)
             // `into_iter()` consumes `stack_map`. Since we own it (via ptr::read),
@@ -448,23 +465,10 @@ where
                 // B. Insert using Raw Entry API
                 // We skip the collision check and probe sequence because we know
                 // we are inserting into a fresh, empty map.
-                new_heap
-                    .raw_entry_mut()
+                heap.raw_entry_mut()
                     .from_key_hashed_nocheck(hash, &key)
                     .insert(key, value);
             }
-
-            // 4. Overwrite Union Memory
-            // CRITICAL: We use `ptr::write` to overwrite the union field.
-            // If we used simple assignment (`self.data.heap = ...`), Rust would try to
-            // Drop the *old* value at that memory address.
-            // But the old value is the `stack` map bits! Treating stack bits as a
-            // heap map pointer would cause a segfault (freeing invalid memory).
-            // `ptr::write` overwrites blindly without dropping the old garbage.
-            ptr::write(&mut self.data.heap, ManuallyDrop::new(new_heap));
-
-            // 5. Flip the Switch
-            self.on_stack = false;
         }
     }
 }
@@ -1159,5 +1163,66 @@ mod map_coverage_tests {
         assert_eq!(map[&1], 10);
         map[&1] = 100;
         assert_eq!(map.get(&1), Some(&100));
+    }
+
+    /// `spill_to_heap` must not leave the map owning elements it has already
+    /// handed over.
+    ///
+    /// The migration reads the inline map out with `ptr::read`, so `self` and
+    /// the local copy own the same elements until `on_stack` is flipped at the
+    /// very end. The loop in between calls `K::hash`, which is user code and
+    /// may unwind. If it does, the local copy and the partially built heap map
+    /// are dropped during unwinding, but `on_stack` is still `true`, so `Drop
+    /// for SmallMap` destroys the same elements again.
+    #[test]
+    fn spill_to_heap_is_panic_safe() {
+        use std::cell::Cell;
+        use std::hash::{Hash, Hasher};
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        thread_local! {
+            static DROPS: Cell<usize> = const { Cell::new(0) };
+            static ARMED: Cell<bool> = const { Cell::new(false) };
+        }
+
+        #[derive(PartialEq, Eq)]
+        struct Key(u32);
+
+        impl Hash for Key {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                if self.0 == 1 && ARMED.with(|a| a.get()) {
+                    panic!("the user's Hash impl unwound");
+                }
+                self.0.hash(state);
+            }
+        }
+
+        impl Drop for Key {
+            fn drop(&mut self) {
+                DROPS.with(|d| d.set(d.get() + 1));
+            }
+        }
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut map: SmallMap<Key, u32, 4> = SmallMap::new();
+            map.insert(Key(0), 0);
+            map.insert(Key(1), 1);
+            map.insert(Key(2), 2);
+            map.insert(Key(3), 3);
+            assert!(map.is_on_stack());
+
+            // Arm only now: `insert` hashes the query key on the way in.
+            ARMED.with(|a| a.set(true));
+
+            // The inline storage is full, so this spills.
+            map.insert(Key(4), 4);
+        }));
+
+        assert!(result.is_err(), "the spill must have unwound");
+        assert_eq!(
+            DROPS.with(|d| d.get()),
+            5,
+            "each key must be destroyed exactly once"
+        );
     }
 }
