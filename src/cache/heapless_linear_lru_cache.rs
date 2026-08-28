@@ -346,19 +346,23 @@ where
         self.peek(key)
     }
     fn clear(&mut self) {
-        let mut curr = self.head;
-        while curr != I::NONE {
-            let idx = curr.as_usize();
-            let next = self.nexts[idx];
+        // `Drop` for this type walks the LRU list from `head`, so unlink each
+        // entry before destroying it: a destructor is user-controlled and may
+        // unwind, and whatever is left must stay reachable exactly once.
+        self.tail = I::NONE;
+        self.num_entries = I::ZERO;
+
+        while self.head != I::NONE {
+            let idx = self.head.as_usize();
+            self.head = self.nexts[idx];
             unsafe {
                 ptr::drop_in_place(self.keys[idx].as_mut_ptr());
                 ptr::drop_in_place(self.values[idx].as_mut_ptr());
             }
-            curr = next;
         }
-        self.head = I::NONE;
-        self.tail = I::NONE;
-        self.num_entries = I::ZERO;
+
+        // Rebuild the free list only once the storage is empty: it reuses
+        // `nexts`, which the walk above needs intact.
         self.free_head = if N > 0 { I::ZERO } else { I::NONE };
         if N > 0 {
             let mut idx = I::ZERO;
@@ -392,12 +396,22 @@ where
     {
         if let Some(idx) = self.find_index(key) {
             unsafe {
-                ptr::drop_in_place(self.keys[idx.as_usize()].as_mut_ptr());
+                // Move both halves of the entry out and finish unlinking it
+                // before running any user code: the key's destructor may
+                // unwind, and the cache must already describe its
+                // post-removal state by then.
+                let removed_key = ptr::read(self.keys[idx.as_usize()].as_ptr());
                 let val = ptr::read(self.values[idx.as_usize()].as_ptr());
+
                 self.detach(idx);
                 self.nexts[idx.as_usize()] = self.free_head;
                 self.free_head = idx;
                 self.num_entries = self.num_entries.dec();
+
+                // The cache no longer owns the key, so an unwind here is
+                // harmless.
+                drop(removed_key);
+
                 Some(val)
             }
         } else {
@@ -696,4 +710,151 @@ mod tests {
         assert_eq!(cache.get(&1), None);
         assert_eq!(cache.pop_lru(), None);
     }
+
+    /// `clear` must not leave the cache claiming ownership of entries it has
+    /// already destroyed.
+    ///
+    /// The method walks the LRU list destroying each key and value in place and
+    /// resets the list, the sorted index, the entry count and the free list only
+    /// afterwards. A destructor is user-controlled and may unwind; if it does,
+    /// `head` still points at the entry that was just destroyed, and `Drop`
+    /// walks the same list a second time.
+    #[test]
+    fn clear_is_panic_safe() {
+        use std::cell::Cell;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        thread_local! {
+            static LIVE: Cell<isize> = const { Cell::new(0) };
+        }
+
+        struct Value {
+            panic_on_drop: bool,
+        }
+
+        impl Value {
+            fn new(panic_on_drop: bool) -> Self {
+                LIVE.with(|l| l.set(l.get() + 1));
+                Value { panic_on_drop }
+            }
+        }
+
+        impl Drop for Value {
+            fn drop(&mut self) {
+                LIVE.with(|l| l.set(l.get() - 1));
+                if self.panic_on_drop {
+                    // Disarm first: a panic escaping a destructor that is
+                    // itself running during an unwind aborts the process.
+                    self.panic_on_drop = false;
+                    panic!("the value's destructor unwound");
+                }
+            }
+        }
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut cache: HeaplessLinearLruCache<u32, Value, 4> = HeaplessLinearLruCache::new();
+            cache.push(0, Value::new(false));
+            cache.push(1, Value::new(true));
+            cache.push(2, Value::new(false));
+
+            cache.clear();
+        }));
+
+        assert!(
+            result.is_err(),
+            "a destructor must have unwound out of `clear`"
+        );
+        assert_eq!(
+            LIVE.with(|l| l.get()),
+            0,
+            "every value must be destroyed exactly once"
+        );
+    }
+
+    /// `pop` must not leave the cache claiming ownership of a key it has
+    /// already destroyed.
+    ///
+    /// The method destroys the key in place and only afterwards detaches the
+    /// entry, returns its slot to the free list and decrements the count. If
+    /// the key's destructor unwinds, the entry is still on the LRU list, and
+    /// `Drop` destroys the same key a second time.
+    #[test]
+    fn pop_is_panic_safe() {
+        use std::cell::Cell;
+        use std::hash::{Hash, Hasher};
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        thread_local! {
+            static LIVE: Cell<isize> = const { Cell::new(0) };
+        }
+
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        struct Key {
+            value: u32,
+            panic_on_drop: bool,
+        }
+
+        impl Key {
+            fn new(value: u32, panic_on_drop: bool) -> Self {
+                LIVE.with(|l| l.set(l.get() + 1));
+                Key {
+                    value,
+                    panic_on_drop,
+                }
+            }
+        }
+
+        impl Clone for Key {
+            fn clone(&self) -> Self {
+                // The clone must not inherit the arming: only the original is
+                // meant to unwind, and a clone destroyed during unwinding would
+                // abort the process.
+                Key::new(self.value, false)
+            }
+        }
+
+        impl Hash for Key {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.value.hash(state);
+            }
+        }
+
+        impl std::borrow::Borrow<u32> for Key {
+            fn borrow(&self) -> &u32 {
+                &self.value
+            }
+        }
+
+        impl Drop for Key {
+            fn drop(&mut self) {
+                LIVE.with(|l| l.set(l.get() - 1));
+                if self.panic_on_drop {
+                    // Disarm first: a panic escaping a destructor that is
+                    // itself running during an unwind aborts the process.
+                    self.panic_on_drop = false;
+                    panic!("the key's destructor unwound");
+                }
+            }
+        }
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut cache: HeaplessLinearLruCache<Key, u32, 4> = HeaplessLinearLruCache::new();
+            cache.push(Key::new(0, false), 0);
+            cache.push(Key::new(1, true), 1);
+            cache.push(Key::new(2, false), 2);
+
+            cache.pop(&1u32);
+        }));
+
+        assert!(
+            result.is_err(),
+            "the key's destructor must have unwound out of `pop`"
+        );
+        assert_eq!(
+            LIVE.with(|l| l.get()),
+            0,
+            "every key must be destroyed exactly once"
+        );
+    }
+
 }
