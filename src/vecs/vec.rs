@@ -355,19 +355,24 @@ impl<T, const N: usize> SmallVec<T, N> {
     /// Shortens the vector, keeping the first `len` elements and dropping the rest.
     pub fn truncate(&mut self, len: usize) {
         if len < self.len {
+            let old_len = self.len;
+
+            // Commit the new length before destroying anything: an element's
+            // destructor may unwind, and the vector must not be left claiming
+            // ownership of values that have already been destroyed.
+            self.len = len;
+
             unsafe {
                 let ptr = if self.on_stack {
                     (*self.data.stack).as_mut_ptr() as *mut T
                 } else {
+                    (*self.data.heap).set_len(len);
                     (*self.data.heap).as_mut_ptr()
                 };
-                for i in len..self.len {
-                    ptr::drop_in_place(ptr.add(i));
-                }
-            }
-            self.len = len;
-            if !self.on_stack {
-                unsafe { (*self.data.heap).set_len(len) };
+
+                // Drop the tail as a slice, so that a panicking destructor does
+                // not leak the elements behind it.
+                ptr::drop_in_place(ptr::slice_from_raw_parts_mut(ptr.add(len), old_len - len));
             }
         }
     }
@@ -377,39 +382,90 @@ impl<T, const N: usize> SmallVec<T, N> {
         self.truncate(0);
     }
 
-    /// Retains only the elements specified by the predicate.
-    ///
-    /// In other words, remove all elements `e` such that `f(&e)` returns `false`.
-    /// This method operates in place, visiting each element exactly once in the original order.
     pub fn retain<F>(&mut self, mut f: F)
     where
         F: FnMut(&T) -> bool,
     {
-        let len = self.len;
-        let mut del = 0;
-        unsafe {
-            let ptr = if self.on_stack {
+        let original_len = self.len;
+
+        /// Restores the vector to a consistent state when `f` or a destructor
+        /// unwinds: the elements that were kept stay at the front, and the ones
+        /// that have not been visited yet are shifted up behind them, so that
+        /// nothing is duplicated or leaked.
+        struct Guard<'a, T, const N: usize> {
+            vec: &'a mut SmallVec<T, N>,
+            ptr: *mut T,
+            visited: usize,
+            kept: usize,
+            original_len: usize,
+        }
+
+        impl<T, const N: usize> Drop for Guard<'_, T, N> {
+            fn drop(&mut self) {
+                let unvisited = self.original_len - self.visited;
+                if unvisited > 0 && self.kept < self.visited {
+                    unsafe {
+                        ptr::copy(
+                            self.ptr.add(self.visited),
+                            self.ptr.add(self.kept),
+                            unvisited,
+                        );
+                    }
+                }
+
+                self.vec.len = self.kept + unvisited;
+                if !self.vec.on_stack {
+                    unsafe { (*self.vec.data.heap).set_len(self.vec.len) };
+                }
+            }
+        }
+
+        // Nothing is owned by the vector's length while the loop runs: the
+        // guard is the only thing that will restore it.
+        let ptr = unsafe {
+            if self.on_stack {
                 (*self.data.stack).as_mut_ptr() as *mut T
             } else {
                 (*self.data.heap).as_mut_ptr()
-            };
-
-            for i in 0..len {
-                if !f(&*ptr.add(i)) {
-                    ptr::drop_in_place(ptr.add(i));
-                    del += 1;
-                } else if del > 0 {
-                    let val = ptr::read(ptr.add(i));
-                    ptr::write(ptr.add(i - del), val);
-                }
             }
-            self.len -= del;
-            if !self.on_stack {
-                (*self.data.heap).set_len(self.len);
+        };
+        self.len = 0;
+        if !self.on_stack {
+            unsafe { (*self.data.heap).set_len(0) };
+        }
+
+        let mut guard = Guard {
+            vec: self,
+            ptr,
+            visited: 0,
+            kept: 0,
+            original_len,
+        };
+
+        for i in 0..original_len {
+            // `f` may unwind. Until it returns, this element is neither kept
+            // nor removed, so the guard must still account for it.
+            if unsafe { f(&*guard.ptr.add(i)) } {
+                if guard.kept != i {
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            guard.ptr.add(i),
+                            guard.ptr.add(guard.kept),
+                            1,
+                        );
+                    }
+                }
+                guard.kept += 1;
+                guard.visited = i + 1;
+            } else {
+                // Mark the element as consumed before destroying it: its
+                // destructor may unwind, and the guard must not move a slot
+                // that no longer holds a live value.
+                guard.visited = i + 1;
+                unsafe { ptr::drop_in_place(guard.ptr.add(i)) };
             }
         }
     }
-
     /// Automatically generated documentation for this item.
     pub fn shrink_to_fit(&mut self) {
         if !self.on_stack {
@@ -1148,5 +1204,185 @@ mod vec_coverage_tests {
         assert_eq!(it.size_hint().0, 3);
         let collected: Vec<_> = it.collect();
         assert_eq!(collected, vec![1, 2, 3]);
+    }
+
+    /// `truncate` must not leave the vector claiming ownership of elements it
+    /// has already destroyed.
+    ///
+    /// The method destroys the tail elements one by one and commits the new
+    /// length only afterwards. An element's destructor is user-controlled and
+    /// may unwind; if it does, the length is never updated, and `Drop for
+    /// SmallVec` destroys the whole original range a second time.
+    #[test]
+    fn truncate_is_panic_safe() {
+        use std::cell::Cell;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        thread_local! {
+            static LIVE: Cell<isize> = const { Cell::new(0) };
+        }
+
+        struct Item {
+            panic_on_drop: bool,
+        }
+
+        impl Item {
+            fn new(panic_on_drop: bool) -> Self {
+                LIVE.with(|l| l.set(l.get() + 1));
+                Item { panic_on_drop }
+            }
+        }
+
+        impl Drop for Item {
+            fn drop(&mut self) {
+                LIVE.with(|l| l.set(l.get() - 1));
+                if self.panic_on_drop {
+                    // Disarm first: a panic escaping a destructor that is
+                    // itself running during an unwind aborts the process.
+                    self.panic_on_drop = false;
+                    panic!("the element's destructor unwound");
+                }
+            }
+        }
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut vec: SmallVec<Item, 4> = SmallVec::new();
+            vec.push(Item::new(false));
+            vec.push(Item::new(true));
+            vec.push(Item::new(false));
+
+            vec.truncate(1);
+        }));
+
+        assert!(
+            result.is_err(),
+            "the element at index 1 must have unwound out of `truncate`"
+        );
+        assert_eq!(
+            LIVE.with(|l| l.get()),
+            0,
+            "every element must be destroyed exactly once"
+        );
+    }
+
+    /// `retain` must not leave the vector claiming ownership of a slot that a
+    /// compaction has duplicated.
+    ///
+    /// A retained element is moved down with `ptr::read` followed by
+    /// `ptr::write`. That move is not destructive: the source slot is not
+    /// invalidated, so the element exists in two slots at once. The length is
+    /// reduced only after the loop, so if the predicate unwinds after at least
+    /// one element has been shifted, both copies stay inside the stale length
+    /// and `Drop for SmallVec` destroys the same value twice.
+    ///
+    /// No destructor needs to panic here — the predicate alone is enough.
+    #[test]
+    fn retain_is_panic_safe_on_predicate_unwind() {
+        use std::cell::Cell;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        thread_local! {
+            static LIVE: Cell<isize> = const { Cell::new(0) };
+        }
+
+        struct Item(u32);
+
+        impl Item {
+            fn new(v: u32) -> Self {
+                LIVE.with(|l| l.set(l.get() + 1));
+                Item(v)
+            }
+        }
+
+        impl Drop for Item {
+            fn drop(&mut self) {
+                LIVE.with(|l| l.set(l.get() - 1));
+            }
+        }
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut vec: SmallVec<Item, 4> = SmallVec::new();
+            vec.push(Item::new(0));
+            vec.push(Item::new(1));
+            vec.push(Item::new(2));
+            vec.push(Item::new(3));
+
+            // Element 0 is dropped, so 1 and 2 are shifted down one slot each
+            // before the predicate unwinds on element 3.
+            vec.retain(|x| {
+                assert!(x.0 != 3, "the predicate unwound");
+                x.0 != 0
+            });
+        }));
+
+        assert!(result.is_err(), "the predicate must have unwound");
+        assert_eq!(
+            LIVE.with(|l| l.get()),
+            0,
+            "every element must be destroyed exactly once"
+        );
+    }
+
+        /// `retain` must not leave the vector claiming ownership of an element it
+    /// has already destroyed.
+    ///
+    /// A removed element is destroyed in place, and the length is reduced only
+    /// after the loop. If that destructor unwinds, the length still counts the
+    /// removed element, and `Drop for SmallVec` destroys it a second time.
+    #[test]
+    fn retain_is_panic_safe_on_destructor_unwind() {
+        use std::cell::Cell;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        thread_local! {
+            static LIVE: Cell<isize> = const { Cell::new(0) };
+        }
+
+        struct Item {
+            value: u32,
+            panic_on_drop: bool,
+        }
+
+        impl Item {
+            fn new(value: u32, panic_on_drop: bool) -> Self {
+                LIVE.with(|l| l.set(l.get() + 1));
+                Item {
+                    value,
+                    panic_on_drop,
+                }
+            }
+        }
+
+        impl Drop for Item {
+            fn drop(&mut self) {
+                LIVE.with(|l| l.set(l.get() - 1));
+                if self.panic_on_drop {
+                    // Disarm first: a panic escaping a destructor that is
+                    // itself running during an unwind aborts the process.
+                    self.panic_on_drop = false;
+                    panic!("the element's destructor unwound");
+                }
+            }
+        }
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut vec: SmallVec<Item, 4> = SmallVec::new();
+            vec.push(Item::new(0, false));
+            vec.push(Item::new(1, true));
+            vec.push(Item::new(2, false));
+
+            // Removing element 1 runs its panicking destructor in place.
+            vec.retain(|x| x.value != 1);
+        }));
+
+        assert!(
+            result.is_err(),
+            "the removed element's destructor must have unwound"
+        );
+        assert_eq!(
+            LIVE.with(|l| l.get()),
+            0,
+            "every element must be destroyed exactly once"
+        );
     }
 }
